@@ -18,3 +18,10 @@ MPI_xl_dump_errs :
 
 MPI_OMP_xl : 
 	mpixlC -O1 -qstrict -qarch=pwr8 -qtune=pwr8 -qsmp=omp -I ./include -std=c++11 ./MPI.cpp ./source/solver.cpp -o MPI_OMP
+
+GPU : 
+	nvcc -I ./include ./source/solver.cpp ./GPU.cpp -c
+	nvcc -arch=native -Xptxas -v ./source/compute.cu -c -o compute.o
+	nvcc compute.o GPU.o solver.o -o GPU
+	rm compute.o GPU.o solver.o
+	mv GPU ./build

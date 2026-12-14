@@ -10,3 +10,4 @@ lib/
 /errs_and_diffs/
 /.venv/
 /build/
+/gpu_build/

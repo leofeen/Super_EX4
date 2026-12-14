@@ -213,332 +213,468 @@ Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
     return iteration;
 }
 
-Matrix<double> Solver::solve_mpi(double precision, int &iteration_count)
+Matrix<double> Solver::solve_explicit_gpu(double precision, int& iteration_count)
 {
-    double all_error_sqr = 0;
+    double beta;
+    Matrix<double> iteration(this->M+1, this->N+1);
+
+    double error;
+
+    auto r = this->B - this->operator_A(iteration);
+
+    auto descent = r.hadamard_division(this->D);
+    auto A_descent = this->operator_A(descent);
+
+    double scalar_product_weight = this->h_x * this->h_y;
+    double zr = this->scalar_product(descent, r) / scalar_product_weight;
+    double zr_next;
+    double descent_A_descent = this->scalar_product(A_descent, descent) / scalar_product_weight;
+    double descent_sqr;
+
     double inv_h_x_sqr = 1.0 / pow(this->h_x, 2);
     double inv_h_y_sqr = 1.0 / pow(this->h_y, 2);
-    double scalar_product_weight = this->h_x * this->h_y;
 
-    Matrix<double> result(this->M+1, this->N+1);
+    auto step =  zr / descent_A_descent;
 
-    double all_zr = 0;
-    double all_descent_A_descent = 0;
-    double all_zr_next = 0;
+    int number_of_elements = (this->M + 1)*(this->N + 1);
+    double* device_iteration;
+    double* device_r;
+    double* device_descent;
+    double* device_A_descent;
+    double* device_D;
 
-    int all_iterations = 0;
+    SAFE_CALL(cudaMalloc((void**) &device_iteration, number_of_elements*sizeof(double)));
+    SAFE_CALL(cudaMalloc((void**) &device_r, number_of_elements*sizeof(double)));
+    SAFE_CALL(cudaMalloc((void**) &device_descent, number_of_elements*sizeof(double)));
+    SAFE_CALL(cudaMalloc((void**) &device_A_descent, number_of_elements*sizeof(double)));
+    SAFE_CALL(cudaMalloc((void**) &device_D, number_of_elements*sizeof(double)));
 
-    int number_of_processes;
-    MPI_Comm_size(MPI_COMM_WORLD, &number_of_processes);
-    this->set_number_of_divisions(number_of_processes);
+    cudaMemcpy(device_D, this->D.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
 
-    MPI_Comm grid;
-    int dims[2] = {this->number_of_divisions_x, this->number_of_divisions_y};
-    int periods[2] = {0, 0};
-    MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &grid);
-
-    int rank;
-    int coordinates[2];
-
-    MPI_Comm_rank(grid, &rank);
-    MPI_Cart_coords(grid, rank, 2, coordinates);
-
-    int neighbors[4];
-    MPI_Cart_shift(grid, 1, 1, &neighbors[1], &neighbors[0]);
-    MPI_Cart_shift(grid, 0, 1, &neighbors[2], &neighbors[3]);
-
-    auto x_range_min = this->get_x_range_min(coordinates[0]);
-    auto x_range_max = this->get_x_range_max(coordinates[0]);
-    auto y_range_min = this->get_y_range_min(coordinates[1]);
-    auto y_range_max = this->get_y_range_max(coordinates[1]);
-
-    int local_x_dim = x_range_max - x_range_min + 1;
-    int local_y_dim = y_range_max - y_range_min + 1;
-
-    double beta;
-    Matrix<double> local_iteration(local_x_dim, local_y_dim);
-
-    double local_error_sqr;
-    Matrix<double> r(local_x_dim, local_y_dim);
-    Matrix<double> descent(local_x_dim, local_y_dim);
-    Matrix<double> A_descent(local_x_dim, local_y_dim);
-
-    double local_zr = 0;
-    double local_zr_next = 0;
-    double local_descent_A_descent = 0;
-    double local_descent_sqr;
-
-    #pragma omp parallel for reduction(+ : local_zr)
-    for (int i = 0; i < local_x_dim; i++)
-    {
-        for (int j = 0; j < local_y_dim; j++)
-        {
-            r.set(i, j, this->B.get(i + x_range_min, j + y_range_min));
-            descent.set(i, j, r.get(i, j) / this->D.get(i + x_range_min, j + y_range_min));
-        
-            local_zr += r.get(i, j) * descent.get(i, j);
-        }
-    }
-
-    int buf_space = std::max(std::floor(this->M / this->number_of_divisions_x) + 1, std::floor(this->N / this->number_of_divisions_y) + 1);
-    Matrix<double> send_buf_descent(4, buf_space);
-
-    #pragma omp parallel for
-    for (int i = 0; i < local_x_dim; i++)
-    {
-        send_buf_descent.set(1, i, descent.get(i, 0));
-        send_buf_descent.set(0, i, descent.get(i, local_y_dim-1)); 
-    }
-    
-    #pragma omp parallel for
-    for (int j = 0; j < local_y_dim; j++)
-    {
-        send_buf_descent.set(2, j, descent.get(0, j));  
-        send_buf_descent.set(3, j, descent.get(local_x_dim-1, j)); 
-    }
-
-    MPI_Request send_descent_requests[4] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
-
-    for (int i = 0; i < 4; i++)
-    {
-        MPI_Isend(send_buf_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &send_descent_requests[i]);
-    }
-
-    #pragma omp parallel for reduction(+ : local_descent_A_descent)
-    for (int i = 1; i < local_x_dim - 1; i++)
-    {
-        for (int j = 1; j < local_y_dim - 1; j++)
-        {
-            A_descent.set(i, j, -(descent.get(i+1, j) + descent.get(i-1, j)) * inv_h_x_sqr - (descent.get(i, j+1) + descent.get(i, j-1)) * inv_h_y_sqr + D.get(i + x_range_min, j + y_range_min)*descent.get(i, j));
-            local_descent_A_descent += descent.get(i, j) * A_descent.get(i, j);
-        }
-    }
-
-    Matrix<double> neighbors_descent(4, buf_space);
-    MPI_Request recv_descent_requests[4] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
-
-    for (int i = 0; i < 4; i++)
-    {
-        MPI_Irecv(neighbors_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &recv_descent_requests[i]);
-    }
-
-    MPI_Waitall(4, recv_descent_requests, MPI_STATUSES_IGNORE);
-    MPI_Waitall(4, send_descent_requests, MPI_STATUSES_IGNORE);
-
-    #pragma omp parallel for reduction(+ : local_descent_A_descent)
-    for (int i = 1; i < local_x_dim-1; i++)
-    {
-        A_descent.set(i, 0, -(descent.get(i+1, 0) + descent.get(i-1, 0)) * inv_h_x_sqr - (descent.get(i, 1) + neighbors_descent.get(1, i)) * inv_h_y_sqr + D.get(i + x_range_min, y_range_min)*descent.get(i, 0));
-        A_descent.set(i, local_y_dim-1, -(descent.get(i+1, local_y_dim-1) + descent.get(i-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, i) + descent.get(i, local_y_dim-1-1)) * inv_h_y_sqr + D.get(i + x_range_min, local_y_dim-1 + y_range_min)*descent.get(i, local_y_dim-1));
-        local_descent_A_descent += descent.get(i, 0) * A_descent.get(i, 0);
-        local_descent_A_descent += descent.get(i, local_y_dim-1) * A_descent.get(i, local_y_dim-1);
-    }
-
-    #pragma omp parallel for reduction(+ : local_descent_A_descent)
-    for (int j = 1; j < local_y_dim-1; j++)
-    {
-        A_descent.set(0, j, -(descent.get(1, j) + neighbors_descent.get(2, j)) * inv_h_x_sqr - (descent.get(0, j+1) + descent.get(0, j-1)) * inv_h_y_sqr + D.get(x_range_min, j + y_range_min)*descent.get(0, j));
-        A_descent.set(local_x_dim-1, j, -(neighbors_descent.get(3, j) + descent.get(local_x_dim-1-1, j)) * inv_h_x_sqr - (descent.get(local_x_dim-1, j+1) + descent.get(local_x_dim-1, j-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, j + y_range_min)*descent.get(local_x_dim-1, j));
-        local_descent_A_descent += descent.get(0, j) * A_descent.get(0, j);
-        local_descent_A_descent += descent.get(local_x_dim-1, j) * A_descent.get(local_x_dim-1, j);
-    }
-
-    A_descent.set(0, 0, -(descent.get(1, 0) + neighbors_descent.get(2, 0)) * inv_h_x_sqr - (descent.get(0, 1) + neighbors_descent.get(1, 0)) * inv_h_y_sqr + D.get(x_range_min, y_range_min)*descent.get(0, 0));
-    A_descent.set(local_x_dim-1, 0, -(neighbors_descent.get(3, 0) + descent.get(local_x_dim-1-1, 0)) * inv_h_x_sqr - (descent.get(local_x_dim-1, 1) + neighbors_descent.get(1, local_x_dim-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, y_range_min)*descent.get(local_x_dim-1, 0));
-    A_descent.set(local_x_dim-1, local_y_dim-1, -(neighbors_descent.get(3, local_y_dim-1) + descent.get(local_x_dim-1-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, local_x_dim-1) + descent.get(local_x_dim-1, local_y_dim-1-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, local_y_dim-1 + y_range_min)*descent.get(local_x_dim-1, local_y_dim-1));
-    A_descent.set(0, local_y_dim-1, -(descent.get(1, local_y_dim-1) + neighbors_descent.get(2, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, 0) + descent.get(0, local_y_dim-1-1)) * inv_h_y_sqr + D.get(x_range_min, local_y_dim-1 + y_range_min)*descent.get(0, local_y_dim-1));    
-
-    local_descent_A_descent += descent.get(0, 0) * A_descent.get(0, 0);
-    local_descent_A_descent += descent.get(local_x_dim-1, 0) * A_descent.get(local_x_dim-1, 0);
-    local_descent_A_descent += descent.get(local_x_dim-1, local_y_dim-1) * A_descent.get(local_x_dim-1, local_y_dim-1);
-    local_descent_A_descent += descent.get(0, local_y_dim-1) * A_descent.get(0, local_y_dim-1);
-
-    MPI_Barrier(MPI_COMM_WORLD);
-
-    MPI_Allreduce(&local_zr, &all_zr, 1, MPI_DOUBLE, MPI_SUM, grid);
-    MPI_Allreduce(&local_descent_A_descent, &all_descent_A_descent, 1, MPI_DOUBLE, MPI_SUM, grid);
-
-    double step = all_zr / all_descent_A_descent;
+    cudaMemcpy(device_iteration, iteration.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(device_r, r.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(device_descent, descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(device_A_descent, A_descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
 
     int max_iterations = (this->N - 1) * (this->M - 1);
     // int max_iterations = 2;
     int iteration_number;
     for (iteration_number = 1; iteration_number <= max_iterations; iteration_number++)
     {
-        local_zr_next = 0;
+        zr_next = 0;
 
-        #pragma omp parallel for reduction(+ : local_zr_next)
-        for (int i = 0; i < local_x_dim; i++)
-        {
-            for (int j = 0; j < local_y_dim; j++)
-            {
-                local_iteration.set(i, j, local_iteration.get(i, j) + step*descent.get(i, j));
+        // cudaMemcpy(device_iteration, iteration.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
+        // cudaMemcpy(device_r, r.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
+        // cudaMemcpy(device_descent, descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
+        // cudaMemcpy(device_A_descent, A_descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
 
-                r.set(i, j, r.get(i, j) - step*A_descent.get(i, j));
+        update_iteration_and_r(this->M, this->N, device_iteration, step, device_descent, device_r, device_A_descent);
 
-                local_zr_next += r.get(i, j) * r.get(i, j) / this->D.get(i + x_range_min, j + y_range_min);
-            }
-        }
-
-        MPI_Barrier(MPI_COMM_WORLD);
-
-        MPI_Allreduce(&local_zr_next, &all_zr_next, 1, MPI_DOUBLE, MPI_SUM, grid);
-
-        beta = all_zr_next / all_zr;
-        local_zr = local_zr_next;
-
-        local_descent_sqr = 0;
-
-        #pragma omp parallel for reduction(+ : local_descent_sqr)
-        for (size_t i = 0; i < local_x_dim; i++)
-        {
-            for (size_t j = 0; j < local_y_dim; j++)
-            {
-                descent.set(i, j, r.get(i, j) / this->D.get(i + x_range_min, j + y_range_min) + beta * descent.get(i, j));
-                local_descent_sqr += descent.get(i, j) * descent.get(i, j);
-            }
-        }
-    
-        local_descent_A_descent = 0;
+        cudaMemcpy(r.get_ptr(0, 0), device_r, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
         
-        for (int i = 0; i < local_x_dim; i++)
+        #pragma omp parallel for reduction(+ : zr_next)
+        for (size_t i = 1; i <= this->M-1; i++)
         {
-            send_buf_descent.set(1, i, descent.get(i, 0));
-            send_buf_descent.set(0, i, descent.get(i, local_y_dim-1));
-        }
-
-        for (int j = 0; j < local_y_dim; j++)
-        {
-            send_buf_descent.set(2, j, descent.get(0, j));
-            send_buf_descent.set(3, j, descent.get(local_x_dim-1, j));
-        }
-
-        for (int i = 0; i < 4; i++)
-        {
-            MPI_Isend(send_buf_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &send_descent_requests[i]);
-        }
-
-        #pragma omp parallel for reduction(+ : local_descent_A_descent)
-        for (int i = 1; i < local_x_dim - 1; i++)
-        {
-            for (int j = 1; j < local_y_dim - 1; j++)
+            for (size_t j = 1; j <= this->N-1; j++)
             {
-                A_descent.set(i, j, -(descent.get(i+1, j) + descent.get(i-1, j)) * inv_h_x_sqr - (descent.get(i, j+1) + descent.get(i, j-1)) * inv_h_y_sqr + D.get(i + x_range_min, j + y_range_min)*descent.get(i, j));
-                local_descent_A_descent += descent.get(i, j) * A_descent.get(i, j);
+                zr_next += r.get(i, j) * r.get(i, j) / this->D.get(i, j);
             }
         }
 
-        for (int i = 0; i < 4; i++)
+        beta = zr_next / zr;
+        zr = zr_next;
+
+        update_descent(this->M, this->N, device_descent, beta, device_r, device_D);
+        cudaMemcpy(descent.get_ptr(0, 0), device_descent, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
+    
+        descent_A_descent = 0;
+        descent_sqr = 0;
+
+        update_A_descent(this->M, this->N, device_A_descent, device_descent, device_D, inv_h_x_sqr, inv_h_y_sqr);
+        cudaMemcpy(A_descent.get_ptr(0, 0), device_A_descent, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
+
+        #pragma omp parallel for reduction(+ : descent_A_descent, descent_sqr)
+        for (size_t i = 1; i <= this->M-1; i++)
         {
-            MPI_Irecv(neighbors_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &recv_descent_requests[i]);
+            for (size_t j = 1; j <= this->N-1; j++)
+            {
+                descent_A_descent += descent.get(i, j) * A_descent.get(i, j);
+                descent_sqr += descent.get(i, j) * descent.get(i, j);
+            }
         }
 
-        MPI_Waitall(4, send_descent_requests, MPI_STATUSES_IGNORE);
-        MPI_Waitall(4, recv_descent_requests, MPI_STATUSES_IGNORE);
+        step = zr / descent_A_descent;
 
-        #pragma omp parallel for reduction(+ : local_descent_A_descent)
-        for (int i = 1; i < local_x_dim-1; i++)
-        {
-            A_descent.set(i, 0, -(descent.get(i+1, 0) + descent.get(i-1, 0)) * inv_h_x_sqr - (descent.get(i, 1) + neighbors_descent.get(1, i)) * inv_h_y_sqr + D.get(i + x_range_min, y_range_min)*descent.get(i, 0));
-            A_descent.set(i, local_y_dim-1, -(descent.get(i+1, local_y_dim-1) + descent.get(i-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, i) + descent.get(i, local_y_dim-1-1)) * inv_h_y_sqr + D.get(i + x_range_min, local_y_dim-1 + y_range_min)*descent.get(i, local_y_dim-1));
-            local_descent_A_descent += descent.get(i, 0) * A_descent.get(i, 0);
-            local_descent_A_descent += descent.get(i, local_y_dim-1) * A_descent.get(i, local_y_dim-1);
-        }
+        error = std::sqrt(step*step*descent_sqr*scalar_product_weight);
 
-        #pragma omp parallel for reduction(+ : local_descent_A_descent)
-        for (int j = 1; j < local_y_dim-1; j++)
-        {
-            A_descent.set(0, j, -(descent.get(1, j) + neighbors_descent.get(2, j)) * inv_h_x_sqr - (descent.get(0, j+1) + descent.get(0, j-1)) * inv_h_y_sqr + D.get(x_range_min, j + y_range_min)*descent.get(0, j));
-            A_descent.set(local_x_dim-1, j, -(neighbors_descent.get(3, j) + descent.get(local_x_dim-1-1, j)) * inv_h_x_sqr - (descent.get(local_x_dim-1, j+1) + descent.get(local_x_dim-1, j-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, j + y_range_min)*descent.get(local_x_dim-1, j));
-            local_descent_A_descent += descent.get(0, j) * A_descent.get(0, j);
-            local_descent_A_descent += descent.get(local_x_dim-1, j) * A_descent.get(local_x_dim-1, j);
-        }
-
-        A_descent.set(0, 0, -(descent.get(1, 0) + neighbors_descent.get(2, 0)) * inv_h_x_sqr - (descent.get(0, 1) + neighbors_descent.get(1, 0)) * inv_h_y_sqr + D.get(x_range_min, y_range_min)*descent.get(0, 0));
-        A_descent.set(local_x_dim-1, 0, -(neighbors_descent.get(3, 0) + descent.get(local_x_dim-1-1, 0)) * inv_h_x_sqr - (descent.get(local_x_dim-1, 1) + neighbors_descent.get(1, local_x_dim-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, y_range_min)*descent.get(local_x_dim-1, 0));
-        A_descent.set(local_x_dim-1, local_y_dim-1, -(neighbors_descent.get(3, local_y_dim-1) + descent.get(local_x_dim-1-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, local_x_dim-1) + descent.get(local_x_dim-1, local_y_dim-1-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, local_y_dim-1 + y_range_min)*descent.get(local_x_dim-1, local_y_dim-1));
-        A_descent.set(0, local_y_dim-1, -(descent.get(1, local_y_dim-1) + neighbors_descent.get(2, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, 0) + descent.get(0, local_y_dim-1-1)) * inv_h_y_sqr + D.get(x_range_min, local_y_dim-1 + y_range_min)*descent.get(0, local_y_dim-1));    
-
-        local_descent_A_descent += descent.get(0, 0) * A_descent.get(0, 0);
-        local_descent_A_descent += descent.get(local_x_dim-1, 0) * A_descent.get(local_x_dim-1, 0);
-        local_descent_A_descent += descent.get(local_x_dim-1, local_y_dim-1) * A_descent.get(local_x_dim-1, local_y_dim-1);
-        local_descent_A_descent += descent.get(0, local_y_dim-1) * A_descent.get(0, local_y_dim-1);
-
-
-        MPI_Barrier(MPI_COMM_WORLD);
-
-        MPI_Allreduce(&local_zr, &all_zr, 1, MPI_DOUBLE, MPI_SUM, grid);
-        MPI_Allreduce(&local_descent_A_descent, &all_descent_A_descent, 1, MPI_DOUBLE, MPI_SUM, grid);
-
-        step = all_zr / all_descent_A_descent;
-
-        local_error_sqr = step*step*local_descent_sqr*scalar_product_weight;
-
-        MPI_Barrier(MPI_COMM_WORLD);
-
-        MPI_Allreduce(&local_error_sqr, &all_error_sqr, 1, MPI_DOUBLE, MPI_SUM, grid);
-
-        #ifdef DUMP_ERRS
-        if (rank == 0)
-        {
-            std::fprintf(this->error_data_file, "%.12f\n", std::sqrt(all_error_sqr));
-        }
-        #endif
-
-        if (std::sqrt(all_error_sqr) < precision)
+        if (error < precision)
         {
             break;
         }
     }
 
-    MPI_Barrier(MPI_COMM_WORLD);
-    MPI_Allreduce(&iteration_number, &all_iterations, 1, MPI_INT, MPI_MAX, grid);
+    cudaMemcpy(iteration.get_ptr(0, 0), device_iteration, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
 
-    if (rank != 0)
-    {
-        MPI_Send(local_iteration.get_ptr(0, 0), local_x_dim*local_y_dim, MPI_DOUBLE, 0, 3, grid);
-    }
+    SAFE_CALL(cudaFree(device_iteration));
+    SAFE_CALL(cudaFree(device_r));
+    SAFE_CALL(cudaFree(device_descent));
+    SAFE_CALL(cudaFree(device_A_descent));
+    SAFE_CALL(cudaFree(device_D));
 
-    if (rank == 0)
-    {
-        iteration_count = all_iterations;
-
-        #pragma omp parallel for
-        for (int i = 0; i < local_x_dim; i++)
-        {
-            for (int j = 0; j < local_y_dim; j++)
-            {
-                result.set(i + x_range_min, j + y_range_min, local_iteration.get(i, j));
-            }
-        }
-
-        for (int other_rank = 1; other_rank < number_of_processes; other_rank++)
-        {
-            int other_coords[2];
-            MPI_Cart_coords(grid, other_rank, 2, other_coords); 
-            int other_x_min = this->get_x_range_min(other_coords[0]); 
-            int other_x_max = this->get_x_range_max(other_coords[0]); 
-            int other_y_min = this->get_y_range_min(other_coords[1]); 
-            int other_y_max = this->get_y_range_max(other_coords[1]); 
-            int other_x_dim = other_x_max - other_x_min + 1;
-            int other_y_dim = other_y_max - other_y_min + 1;
-
-            std::vector<double> other_iteration(other_x_dim*other_y_dim);
-            MPI_Recv(&other_iteration[0], other_x_dim*other_y_dim, MPI_DOUBLE, other_rank, 3, grid, MPI_STATUS_IGNORE);
-
-            #pragma omp parallel for
-            for (int i = 0; i < other_x_dim; i++)
-            {
-                for (int j = 0; j < other_y_dim; j++)
-                {
-                    result.set(i + other_x_min, j + other_y_min, other_iteration[i*other_y_dim + j]);
-                }
-            }
-        }
-    }
-
-    return result;
+    iteration_count = iteration_number;
+    return iteration;
 }
+
+Matrix<double> Solver::solve_explicit_gpu_thrust(double precision, int& iteration_count)
+{
+    Matrix<double> iteration(this->M+1, this->N+1);
+
+    auto r = this->B - this->operator_A(iteration);
+
+    auto descent = r.hadamard_division(this->D);
+    auto A_descent = this->operator_A(descent);
+
+    double scalar_product_weight = this->h_x * this->h_y;
+    double zr = this->scalar_product(descent, r) / scalar_product_weight;
+    double descent_A_descent = this->scalar_product(A_descent, descent) / scalar_product_weight;
+
+    double inv_h_x_sqr = 1.0 / pow(this->h_x, 2);
+    double inv_h_y_sqr = 1.0 / pow(this->h_y, 2);
+
+    auto step =  zr / descent_A_descent;
+
+    solve_with_thrust(precision, iteration_count, iteration.get_ptr(0, 0), r.get_ptr(0, 0), descent.get_ptr(0, 0), A_descent.get_ptr(0, 0), scalar_product_weight, zr, inv_h_x_sqr, inv_h_y_sqr, step, this->M, this->N, this->D.get_ptr(0, 0));
+ 
+    return iteration;
+}
+
+
+// Matrix<double> Solver::solve_mpi(double precision, int &iteration_count)
+// {
+//     double all_error_sqr = 0;
+//     double inv_h_x_sqr = 1.0 / pow(this->h_x, 2);
+//     double inv_h_y_sqr = 1.0 / pow(this->h_y, 2);
+//     double scalar_product_weight = this->h_x * this->h_y;
+
+//     Matrix<double> result(this->M+1, this->N+1);
+
+//     double all_zr = 0;
+//     double all_descent_A_descent = 0;
+//     double all_zr_next = 0;
+
+//     int all_iterations = 0;
+
+//     int number_of_processes;
+//     MPI_Comm_size(MPI_COMM_WORLD, &number_of_processes);
+//     this->set_number_of_divisions(number_of_processes);
+
+//     MPI_Comm grid;
+//     int dims[2] = {this->number_of_divisions_x, this->number_of_divisions_y};
+//     int periods[2] = {0, 0};
+//     MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &grid);
+
+//     int rank;
+//     int coordinates[2];
+
+//     MPI_Comm_rank(grid, &rank);
+//     MPI_Cart_coords(grid, rank, 2, coordinates);
+
+//     int neighbors[4];
+//     MPI_Cart_shift(grid, 1, 1, &neighbors[1], &neighbors[0]);
+//     MPI_Cart_shift(grid, 0, 1, &neighbors[2], &neighbors[3]);
+
+//     auto x_range_min = this->get_x_range_min(coordinates[0]);
+//     auto x_range_max = this->get_x_range_max(coordinates[0]);
+//     auto y_range_min = this->get_y_range_min(coordinates[1]);
+//     auto y_range_max = this->get_y_range_max(coordinates[1]);
+
+//     int local_x_dim = x_range_max - x_range_min + 1;
+//     int local_y_dim = y_range_max - y_range_min + 1;
+
+//     double beta;
+//     Matrix<double> local_iteration(local_x_dim, local_y_dim);
+
+//     double local_error_sqr;
+//     Matrix<double> r(local_x_dim, local_y_dim);
+//     Matrix<double> descent(local_x_dim, local_y_dim);
+//     Matrix<double> A_descent(local_x_dim, local_y_dim);
+
+//     double local_zr = 0;
+//     double local_zr_next = 0;
+//     double local_descent_A_descent = 0;
+//     double local_descent_sqr;
+
+//     #pragma omp parallel for reduction(+ : local_zr)
+//     for (int i = 0; i < local_x_dim; i++)
+//     {
+//         for (int j = 0; j < local_y_dim; j++)
+//         {
+//             r.set(i, j, this->B.get(i + x_range_min, j + y_range_min));
+//             descent.set(i, j, r.get(i, j) / this->D.get(i + x_range_min, j + y_range_min));
+        
+//             local_zr += r.get(i, j) * descent.get(i, j);
+//         }
+//     }
+
+//     int buf_space = std::max(std::floor(this->M / this->number_of_divisions_x) + 1, std::floor(this->N / this->number_of_divisions_y) + 1);
+//     Matrix<double> send_buf_descent(4, buf_space);
+
+//     #pragma omp parallel for
+//     for (int i = 0; i < local_x_dim; i++)
+//     {
+//         send_buf_descent.set(1, i, descent.get(i, 0));
+//         send_buf_descent.set(0, i, descent.get(i, local_y_dim-1)); 
+//     }
+    
+//     #pragma omp parallel for
+//     for (int j = 0; j < local_y_dim; j++)
+//     {
+//         send_buf_descent.set(2, j, descent.get(0, j));  
+//         send_buf_descent.set(3, j, descent.get(local_x_dim-1, j)); 
+//     }
+
+//     MPI_Request send_descent_requests[4] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+
+//     for (int i = 0; i < 4; i++)
+//     {
+//         MPI_Isend(send_buf_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &send_descent_requests[i]);
+//     }
+
+//     #pragma omp parallel for reduction(+ : local_descent_A_descent)
+//     for (int i = 1; i < local_x_dim - 1; i++)
+//     {
+//         for (int j = 1; j < local_y_dim - 1; j++)
+//         {
+//             A_descent.set(i, j, -(descent.get(i+1, j) + descent.get(i-1, j)) * inv_h_x_sqr - (descent.get(i, j+1) + descent.get(i, j-1)) * inv_h_y_sqr + D.get(i + x_range_min, j + y_range_min)*descent.get(i, j));
+//             local_descent_A_descent += descent.get(i, j) * A_descent.get(i, j);
+//         }
+//     }
+
+//     Matrix<double> neighbors_descent(4, buf_space);
+//     MPI_Request recv_descent_requests[4] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+
+//     for (int i = 0; i < 4; i++)
+//     {
+//         MPI_Irecv(neighbors_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &recv_descent_requests[i]);
+//     }
+
+//     MPI_Waitall(4, recv_descent_requests, MPI_STATUSES_IGNORE);
+//     MPI_Waitall(4, send_descent_requests, MPI_STATUSES_IGNORE);
+
+//     #pragma omp parallel for reduction(+ : local_descent_A_descent)
+//     for (int i = 1; i < local_x_dim-1; i++)
+//     {
+//         A_descent.set(i, 0, -(descent.get(i+1, 0) + descent.get(i-1, 0)) * inv_h_x_sqr - (descent.get(i, 1) + neighbors_descent.get(1, i)) * inv_h_y_sqr + D.get(i + x_range_min, y_range_min)*descent.get(i, 0));
+//         A_descent.set(i, local_y_dim-1, -(descent.get(i+1, local_y_dim-1) + descent.get(i-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, i) + descent.get(i, local_y_dim-1-1)) * inv_h_y_sqr + D.get(i + x_range_min, local_y_dim-1 + y_range_min)*descent.get(i, local_y_dim-1));
+//         local_descent_A_descent += descent.get(i, 0) * A_descent.get(i, 0);
+//         local_descent_A_descent += descent.get(i, local_y_dim-1) * A_descent.get(i, local_y_dim-1);
+//     }
+
+//     #pragma omp parallel for reduction(+ : local_descent_A_descent)
+//     for (int j = 1; j < local_y_dim-1; j++)
+//     {
+//         A_descent.set(0, j, -(descent.get(1, j) + neighbors_descent.get(2, j)) * inv_h_x_sqr - (descent.get(0, j+1) + descent.get(0, j-1)) * inv_h_y_sqr + D.get(x_range_min, j + y_range_min)*descent.get(0, j));
+//         A_descent.set(local_x_dim-1, j, -(neighbors_descent.get(3, j) + descent.get(local_x_dim-1-1, j)) * inv_h_x_sqr - (descent.get(local_x_dim-1, j+1) + descent.get(local_x_dim-1, j-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, j + y_range_min)*descent.get(local_x_dim-1, j));
+//         local_descent_A_descent += descent.get(0, j) * A_descent.get(0, j);
+//         local_descent_A_descent += descent.get(local_x_dim-1, j) * A_descent.get(local_x_dim-1, j);
+//     }
+
+//     A_descent.set(0, 0, -(descent.get(1, 0) + neighbors_descent.get(2, 0)) * inv_h_x_sqr - (descent.get(0, 1) + neighbors_descent.get(1, 0)) * inv_h_y_sqr + D.get(x_range_min, y_range_min)*descent.get(0, 0));
+//     A_descent.set(local_x_dim-1, 0, -(neighbors_descent.get(3, 0) + descent.get(local_x_dim-1-1, 0)) * inv_h_x_sqr - (descent.get(local_x_dim-1, 1) + neighbors_descent.get(1, local_x_dim-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, y_range_min)*descent.get(local_x_dim-1, 0));
+//     A_descent.set(local_x_dim-1, local_y_dim-1, -(neighbors_descent.get(3, local_y_dim-1) + descent.get(local_x_dim-1-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, local_x_dim-1) + descent.get(local_x_dim-1, local_y_dim-1-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, local_y_dim-1 + y_range_min)*descent.get(local_x_dim-1, local_y_dim-1));
+//     A_descent.set(0, local_y_dim-1, -(descent.get(1, local_y_dim-1) + neighbors_descent.get(2, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, 0) + descent.get(0, local_y_dim-1-1)) * inv_h_y_sqr + D.get(x_range_min, local_y_dim-1 + y_range_min)*descent.get(0, local_y_dim-1));    
+
+//     local_descent_A_descent += descent.get(0, 0) * A_descent.get(0, 0);
+//     local_descent_A_descent += descent.get(local_x_dim-1, 0) * A_descent.get(local_x_dim-1, 0);
+//     local_descent_A_descent += descent.get(local_x_dim-1, local_y_dim-1) * A_descent.get(local_x_dim-1, local_y_dim-1);
+//     local_descent_A_descent += descent.get(0, local_y_dim-1) * A_descent.get(0, local_y_dim-1);
+
+//     MPI_Barrier(MPI_COMM_WORLD);
+
+//     MPI_Allreduce(&local_zr, &all_zr, 1, MPI_DOUBLE, MPI_SUM, grid);
+//     MPI_Allreduce(&local_descent_A_descent, &all_descent_A_descent, 1, MPI_DOUBLE, MPI_SUM, grid);
+
+//     double step = all_zr / all_descent_A_descent;
+
+//     int max_iterations = (this->N - 1) * (this->M - 1);
+//     // int max_iterations = 2;
+//     int iteration_number;
+//     for (iteration_number = 1; iteration_number <= max_iterations; iteration_number++)
+//     {
+//         local_zr_next = 0;
+
+//         #pragma omp parallel for reduction(+ : local_zr_next)
+//         for (int i = 0; i < local_x_dim; i++)
+//         {
+//             for (int j = 0; j < local_y_dim; j++)
+//             {
+//                 local_iteration.set(i, j, local_iteration.get(i, j) + step*descent.get(i, j));
+
+//                 r.set(i, j, r.get(i, j) - step*A_descent.get(i, j));
+
+//                 local_zr_next += r.get(i, j) * r.get(i, j) / this->D.get(i + x_range_min, j + y_range_min);
+//             }
+//         }
+
+//         MPI_Barrier(MPI_COMM_WORLD);
+
+//         MPI_Allreduce(&local_zr_next, &all_zr_next, 1, MPI_DOUBLE, MPI_SUM, grid);
+
+//         beta = all_zr_next / all_zr;
+//         local_zr = local_zr_next;
+
+//         local_descent_sqr = 0;
+
+//         #pragma omp parallel for reduction(+ : local_descent_sqr)
+//         for (size_t i = 0; i < local_x_dim; i++)
+//         {
+//             for (size_t j = 0; j < local_y_dim; j++)
+//             {
+//                 descent.set(i, j, r.get(i, j) / this->D.get(i + x_range_min, j + y_range_min) + beta * descent.get(i, j));
+//                 local_descent_sqr += descent.get(i, j) * descent.get(i, j);
+//             }
+//         }
+    
+//         local_descent_A_descent = 0;
+        
+//         for (int i = 0; i < local_x_dim; i++)
+//         {
+//             send_buf_descent.set(1, i, descent.get(i, 0));
+//             send_buf_descent.set(0, i, descent.get(i, local_y_dim-1));
+//         }
+
+//         for (int j = 0; j < local_y_dim; j++)
+//         {
+//             send_buf_descent.set(2, j, descent.get(0, j));
+//             send_buf_descent.set(3, j, descent.get(local_x_dim-1, j));
+//         }
+
+//         for (int i = 0; i < 4; i++)
+//         {
+//             MPI_Isend(send_buf_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &send_descent_requests[i]);
+//         }
+
+//         #pragma omp parallel for reduction(+ : local_descent_A_descent)
+//         for (int i = 1; i < local_x_dim - 1; i++)
+//         {
+//             for (int j = 1; j < local_y_dim - 1; j++)
+//             {
+//                 A_descent.set(i, j, -(descent.get(i+1, j) + descent.get(i-1, j)) * inv_h_x_sqr - (descent.get(i, j+1) + descent.get(i, j-1)) * inv_h_y_sqr + D.get(i + x_range_min, j + y_range_min)*descent.get(i, j));
+//                 local_descent_A_descent += descent.get(i, j) * A_descent.get(i, j);
+//             }
+//         }
+
+//         for (int i = 0; i < 4; i++)
+//         {
+//             MPI_Irecv(neighbors_descent.get_ptr(i, 0), buf_space, MPI_DOUBLE, neighbors[i], 1, grid, &recv_descent_requests[i]);
+//         }
+
+//         MPI_Waitall(4, send_descent_requests, MPI_STATUSES_IGNORE);
+//         MPI_Waitall(4, recv_descent_requests, MPI_STATUSES_IGNORE);
+
+//         #pragma omp parallel for reduction(+ : local_descent_A_descent)
+//         for (int i = 1; i < local_x_dim-1; i++)
+//         {
+//             A_descent.set(i, 0, -(descent.get(i+1, 0) + descent.get(i-1, 0)) * inv_h_x_sqr - (descent.get(i, 1) + neighbors_descent.get(1, i)) * inv_h_y_sqr + D.get(i + x_range_min, y_range_min)*descent.get(i, 0));
+//             A_descent.set(i, local_y_dim-1, -(descent.get(i+1, local_y_dim-1) + descent.get(i-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, i) + descent.get(i, local_y_dim-1-1)) * inv_h_y_sqr + D.get(i + x_range_min, local_y_dim-1 + y_range_min)*descent.get(i, local_y_dim-1));
+//             local_descent_A_descent += descent.get(i, 0) * A_descent.get(i, 0);
+//             local_descent_A_descent += descent.get(i, local_y_dim-1) * A_descent.get(i, local_y_dim-1);
+//         }
+
+//         #pragma omp parallel for reduction(+ : local_descent_A_descent)
+//         for (int j = 1; j < local_y_dim-1; j++)
+//         {
+//             A_descent.set(0, j, -(descent.get(1, j) + neighbors_descent.get(2, j)) * inv_h_x_sqr - (descent.get(0, j+1) + descent.get(0, j-1)) * inv_h_y_sqr + D.get(x_range_min, j + y_range_min)*descent.get(0, j));
+//             A_descent.set(local_x_dim-1, j, -(neighbors_descent.get(3, j) + descent.get(local_x_dim-1-1, j)) * inv_h_x_sqr - (descent.get(local_x_dim-1, j+1) + descent.get(local_x_dim-1, j-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, j + y_range_min)*descent.get(local_x_dim-1, j));
+//             local_descent_A_descent += descent.get(0, j) * A_descent.get(0, j);
+//             local_descent_A_descent += descent.get(local_x_dim-1, j) * A_descent.get(local_x_dim-1, j);
+//         }
+
+//         A_descent.set(0, 0, -(descent.get(1, 0) + neighbors_descent.get(2, 0)) * inv_h_x_sqr - (descent.get(0, 1) + neighbors_descent.get(1, 0)) * inv_h_y_sqr + D.get(x_range_min, y_range_min)*descent.get(0, 0));
+//         A_descent.set(local_x_dim-1, 0, -(neighbors_descent.get(3, 0) + descent.get(local_x_dim-1-1, 0)) * inv_h_x_sqr - (descent.get(local_x_dim-1, 1) + neighbors_descent.get(1, local_x_dim-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, y_range_min)*descent.get(local_x_dim-1, 0));
+//         A_descent.set(local_x_dim-1, local_y_dim-1, -(neighbors_descent.get(3, local_y_dim-1) + descent.get(local_x_dim-1-1, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, local_x_dim-1) + descent.get(local_x_dim-1, local_y_dim-1-1)) * inv_h_y_sqr + D.get(local_x_dim-1 + x_range_min, local_y_dim-1 + y_range_min)*descent.get(local_x_dim-1, local_y_dim-1));
+//         A_descent.set(0, local_y_dim-1, -(descent.get(1, local_y_dim-1) + neighbors_descent.get(2, local_y_dim-1)) * inv_h_x_sqr - (neighbors_descent.get(0, 0) + descent.get(0, local_y_dim-1-1)) * inv_h_y_sqr + D.get(x_range_min, local_y_dim-1 + y_range_min)*descent.get(0, local_y_dim-1));    
+
+//         local_descent_A_descent += descent.get(0, 0) * A_descent.get(0, 0);
+//         local_descent_A_descent += descent.get(local_x_dim-1, 0) * A_descent.get(local_x_dim-1, 0);
+//         local_descent_A_descent += descent.get(local_x_dim-1, local_y_dim-1) * A_descent.get(local_x_dim-1, local_y_dim-1);
+//         local_descent_A_descent += descent.get(0, local_y_dim-1) * A_descent.get(0, local_y_dim-1);
+
+
+//         MPI_Barrier(MPI_COMM_WORLD);
+
+//         MPI_Allreduce(&local_zr, &all_zr, 1, MPI_DOUBLE, MPI_SUM, grid);
+//         MPI_Allreduce(&local_descent_A_descent, &all_descent_A_descent, 1, MPI_DOUBLE, MPI_SUM, grid);
+
+//         step = all_zr / all_descent_A_descent;
+
+//         local_error_sqr = step*step*local_descent_sqr*scalar_product_weight;
+
+//         MPI_Barrier(MPI_COMM_WORLD);
+
+//         MPI_Allreduce(&local_error_sqr, &all_error_sqr, 1, MPI_DOUBLE, MPI_SUM, grid);
+
+//         #ifdef DUMP_ERRS
+//         if (rank == 0)
+//         {
+//             std::fprintf(this->error_data_file, "%.12f\n", std::sqrt(all_error_sqr));
+//         }
+//         #endif
+
+//         if (std::sqrt(all_error_sqr) < precision)
+//         {
+//             break;
+//         }
+//     }
+
+//     MPI_Barrier(MPI_COMM_WORLD);
+//     MPI_Allreduce(&iteration_number, &all_iterations, 1, MPI_INT, MPI_MAX, grid);
+
+//     if (rank != 0)
+//     {
+//         MPI_Send(local_iteration.get_ptr(0, 0), local_x_dim*local_y_dim, MPI_DOUBLE, 0, 3, grid);
+//     }
+
+//     if (rank == 0)
+//     {
+//         iteration_count = all_iterations;
+
+//         #pragma omp parallel for
+//         for (int i = 0; i < local_x_dim; i++)
+//         {
+//             for (int j = 0; j < local_y_dim; j++)
+//             {
+//                 result.set(i + x_range_min, j + y_range_min, local_iteration.get(i, j));
+//             }
+//         }
+
+//         for (int other_rank = 1; other_rank < number_of_processes; other_rank++)
+//         {
+//             int other_coords[2];
+//             MPI_Cart_coords(grid, other_rank, 2, other_coords); 
+//             int other_x_min = this->get_x_range_min(other_coords[0]); 
+//             int other_x_max = this->get_x_range_max(other_coords[0]); 
+//             int other_y_min = this->get_y_range_min(other_coords[1]); 
+//             int other_y_max = this->get_y_range_max(other_coords[1]); 
+//             int other_x_dim = other_x_max - other_x_min + 1;
+//             int other_y_dim = other_y_max - other_y_min + 1;
+
+//             std::vector<double> other_iteration(other_x_dim*other_y_dim);
+//             MPI_Recv(&other_iteration[0], other_x_dim*other_y_dim, MPI_DOUBLE, other_rank, 3, grid, MPI_STATUS_IGNORE);
+
+//             #pragma omp parallel for
+//             for (int i = 0; i < other_x_dim; i++)
+//             {
+//                 for (int j = 0; j < other_y_dim; j++)
+//                 {
+//                     result.set(i + other_x_min, j + other_y_min, other_iteration[i*other_y_dim + j]);
+//                 }
+//             }
+//         }
+//     }
+
+//     return result;
+// }
 
 void Solver::set_number_of_divisions(int number_of_processes)
 {
