@@ -3,6 +3,7 @@
 #include <thrust/reduce.h>
 #include <thrust/functional.h>
 #include <thrust/transform.h>
+#include <thrust/transform_reduce.h>
 
 #define SAFE_CALL(err)do\
 {if(err != 0) \
@@ -11,25 +12,52 @@
     } \
 } while(0)
 
-#define MAX_REDUCE_RANGE (256*256)
+// #define MAX_REDUCE_RANGE (256*256)
 
-double perform_reduce_sum(thrust::device_vector<double> *vector)
+struct add_mul
 {
-    double result = 0.0;
+    const double a;
+    add_mul(double _a): a(_a) {}
 
-    long unsigned int number_of_partitions = vector->size() / MAX_REDUCE_RANGE + 1;
-
-    // printf("%zu %zu %zu\n", vector->size(), MAX_REDUCE_RANGE, number_of_partitions);
-
-    for (int i = 0; i < number_of_partitions; i++)
+    __host__ __device__ double operator()(const double& x, const double& y) const
     {
-        auto start = vector->begin() + i*MAX_REDUCE_RANGE;
-        auto end = vector->size() >= (i+1)*MAX_REDUCE_RANGE ? vector->begin() + (i+1)*MAX_REDUCE_RANGE-1 : vector->end(); 
-        result = thrust::reduce(start, end, result, thrust::plus<double>());
+        return x + a*y;
     }
+};
 
-    return result;
-}
+struct sqr_div
+{
+    __host__ __device__ double operator()(const double& x, const double& y) const
+    {
+        return x*x / y;
+    }
+};
+
+struct sqr
+{
+    __host__ __device__ double operator()(const double& x) const
+    {
+        return x*x;
+    }
+};
+
+// double perform_reduce_sum(thrust::device_vector<double> *vector)
+// {
+//     double result = 0.0;
+
+//     long unsigned int number_of_partitions = vector->size() / MAX_REDUCE_RANGE + 1;
+
+//     // printf("%zu %zu %zu\n", vector->size(), MAX_REDUCE_RANGE, number_of_partitions);
+
+//     for (int i = 0; i < number_of_partitions; i++)
+//     {
+//         auto start = vector->begin() + i*MAX_REDUCE_RANGE;
+//         auto end = vector->size() >= (i+1)*MAX_REDUCE_RANGE ? vector->begin() + (i+1)*MAX_REDUCE_RANGE-1 : vector->end(); 
+//         result = thrust::reduce(start, end, result, thrust::plus<double>());
+//     }
+
+//     return result;
+// }
 
 __global__ void kernel_update_iteration_and_r(const int M, const int N, double *iteration, const double step, double *descent, double *r, double *A_descent)
 {
@@ -266,6 +294,87 @@ void solve_with_thrust(double precision, int& iteration_count, double *iteration
     SAFE_CALL(cudaFree(device_descent));
     SAFE_CALL(cudaFree(device_A_descent));
     SAFE_CALL(cudaFree(device_D));
+
+    iteration_count = iteration_number;
+}
+
+
+void solve_max_thrust(double precision, int& iteration_count, double *iteration, double *r, double *descent, double *A_descent, double scalar_product_weight, double zr_init, double inv_h_x_sqr, double inv_h_y_sqr, double step_init, int M, int N, double *D)
+{
+    double beta;
+    double error;
+
+    double zr = zr_init;
+    double zr_next;
+    double descent_A_descent;
+    double descent_sqr;
+
+    double step = step_init;
+
+    int number_of_elements = (M + 1)*(N + 1);
+
+    thrust::device_vector<double> device_iteration_vector(number_of_elements);
+    thrust::copy(iteration, iteration+number_of_elements, device_iteration_vector.begin());
+
+    thrust::device_vector<double> device_descent_vector(number_of_elements);
+    thrust::copy(descent, descent+number_of_elements, device_descent_vector.begin());
+    double *device_descent_vector_ptr = thrust::raw_pointer_cast(&device_descent_vector[0]);
+
+    thrust::device_vector<double> device_r_vector(number_of_elements);
+    thrust::copy(r, r+number_of_elements, device_r_vector.begin());
+
+    thrust::device_vector<double> device_A_descent_vector(number_of_elements);
+    thrust::copy(A_descent, A_descent+number_of_elements, device_A_descent_vector.begin());
+    double *device_A_descent_vector_ptr = thrust::raw_pointer_cast(&device_A_descent_vector[0]);
+
+    thrust::device_vector<double> device_D_vector(number_of_elements);
+    thrust::copy(D, D+number_of_elements, device_D_vector.begin());
+    double *device_D_vector_ptr = thrust::raw_pointer_cast(&device_D_vector[0]);
+
+    thrust::device_vector<double> zr_next_vector(number_of_elements);
+    thrust::fill(zr_next_vector.begin(), zr_next_vector.end(), 0.0);
+
+    thrust::device_vector<double> descent_sqr_vector(number_of_elements);
+    thrust::device_vector<double> descent_A_descent_vector(number_of_elements);
+
+    thrust::device_vector<double> r_div_D(number_of_elements);
+
+    int max_iterations = (N - 1) * (M - 1);
+    // int max_iterations = 2;
+    int iteration_number;
+    for (iteration_number = 1; iteration_number <= max_iterations; iteration_number++)
+    {
+        thrust::transform(device_iteration_vector.begin(), device_iteration_vector.end(), device_descent_vector.begin(), device_iteration_vector.begin(), add_mul(step));
+        thrust::transform(device_r_vector.begin(), device_r_vector.end(), device_A_descent_vector.begin(), device_r_vector.begin(), add_mul(-step));
+
+        thrust::transform(device_r_vector.begin(), device_r_vector.end(), device_D_vector.begin(), zr_next_vector.begin(), sqr_div());
+        zr_next = thrust::reduce(zr_next_vector.begin(), zr_next_vector.end());
+
+        beta = zr_next / zr;
+        zr = zr_next;
+
+        thrust::transform(device_r_vector.begin(), device_r_vector.end(), device_D_vector.begin(), r_div_D.begin(), thrust::divides<double>());
+        thrust::transform(r_div_D.begin(), r_div_D.end(), device_descent_vector.begin(), device_descent_vector.begin(), add_mul(beta));
+
+        update_A_descent(M, N, device_A_descent_vector_ptr, device_descent_vector_ptr, device_D_vector_ptr, inv_h_x_sqr, inv_h_y_sqr);
+
+        thrust::transform(device_descent_vector.begin(), device_descent_vector.end(), device_A_descent_vector.begin(), descent_A_descent_vector.begin(), thrust::multiplies<double>());
+
+        descent_A_descent = thrust::reduce(descent_A_descent_vector.begin(), descent_A_descent_vector.end());
+        descent_sqr = thrust::transform_reduce(device_descent_vector.begin(), device_descent_vector.end(), sqr(), 0, thrust::plus<double>());
+        
+
+        step = zr / descent_A_descent;
+
+        error = std::sqrt(step*step*descent_sqr*scalar_product_weight);
+
+        if (error < precision)
+        {
+            break;
+        }
+    }
+
+    thrust::copy(device_iteration_vector.begin(), device_iteration_vector.end(), iteration);
 
     iteration_count = iteration_number;
 }
