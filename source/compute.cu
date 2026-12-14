@@ -41,23 +41,6 @@ struct sqr
     }
 };
 
-// double perform_reduce_sum(thrust::device_vector<double> *vector)
-// {
-//     double result = 0.0;
-
-//     long unsigned int number_of_partitions = vector->size() / MAX_REDUCE_RANGE + 1;
-
-//     // printf("%zu %zu %zu\n", vector->size(), MAX_REDUCE_RANGE, number_of_partitions);
-
-//     for (int i = 0; i < number_of_partitions; i++)
-//     {
-//         auto start = vector->begin() + i*MAX_REDUCE_RANGE;
-//         auto end = vector->size() >= (i+1)*MAX_REDUCE_RANGE ? vector->begin() + (i+1)*MAX_REDUCE_RANGE-1 : vector->end(); 
-//         result = thrust::reduce(start, end, result, thrust::plus<double>());
-//     }
-
-//     return result;
-// }
 
 __global__ void kernel_update_iteration_and_r(const int M, const int N, double *iteration, const double step, double *descent, double *r, double *A_descent)
 {
@@ -218,16 +201,12 @@ void solve_with_thrust(double precision, int& iteration_count, double *iteration
     SAFE_CALL(cudaMalloc((void**) &device_A_descent, number_of_elements*sizeof(double)));
     SAFE_CALL(cudaMalloc((void**) &device_D, number_of_elements*sizeof(double)));
 
-    // cudaDeviceSynchronize();
-
     SAFE_CALL(cudaMemcpy(device_D, D, number_of_elements*sizeof(double), cudaMemcpyHostToDevice));
 
     SAFE_CALL(cudaMemcpy(device_iteration, iteration, number_of_elements*sizeof(double), cudaMemcpyHostToDevice));
     SAFE_CALL(cudaMemcpy(device_r, r, number_of_elements*sizeof(double), cudaMemcpyHostToDevice));
     SAFE_CALL(cudaMemcpy(device_descent, descent, number_of_elements*sizeof(double), cudaMemcpyHostToDevice));
     SAFE_CALL(cudaMemcpy(device_A_descent, A_descent, number_of_elements*sizeof(double), cudaMemcpyHostToDevice));
-
-    // cudaDeviceSynchronize();
 
     thrust::device_vector<double> zr_next_vector(number_of_elements);
     thrust::fill(zr_next_vector.begin(), zr_next_vector.end(), 0.0);
@@ -244,34 +223,22 @@ void solve_with_thrust(double precision, int& iteration_count, double *iteration
     int iteration_number;
     for (iteration_number = 1; iteration_number <= max_iterations; iteration_number++)
     {
-        
         update_iteration_and_r(M, N, device_iteration, step, device_descent, device_r, device_A_descent);
-
-        // cudaDeviceSynchronize();
 
         compute_zr(M, N, device_r, device_D, zr_next_vector_ptr);
         zr_next = thrust::reduce(zr_next_vector.begin(), zr_next_vector.end(), 0.0, thrust::plus<double>());
-        // zr_next = perform_reduce_sum(&zr_next_vector);
 
         beta = zr_next / zr;
         zr = zr_next;
 
-        // cudaDeviceSynchronize();
-
         update_descent(M, N, device_descent, beta, device_r, device_D);
 
-        // cudaDeviceSynchronize();
-
         update_A_descent(M, N, device_A_descent, device_descent, device_D, inv_h_x_sqr, inv_h_y_sqr);
-
-        // cudaDeviceSynchronize();
 
         compute_descent_derivs(M, N, device_descent, device_A_descent, descent_sqr_vector_ptr, descent_A_descent_vector_ptr);
 
         descent_A_descent = thrust::reduce(descent_A_descent_vector.begin(), descent_A_descent_vector.end(), 0.0, thrust::plus<double>());
         descent_sqr = thrust::reduce(descent_sqr_vector.begin(), descent_sqr_vector.end(), 0.0, thrust::plus<double>());
-        // descent_A_descent = perform_reduce_sum(&descent_A_descent_vector);
-        // descent_sqr = perform_reduce_sum(&descent_sqr_vector);
 
         step = zr / descent_A_descent;
 
@@ -281,13 +248,9 @@ void solve_with_thrust(double precision, int& iteration_count, double *iteration
         {
             break;
         }
-
-        // cudaDeviceSynchronize();
     }
 
     SAFE_CALL(cudaMemcpy(iteration, device_iteration, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost));
-
-    // cudaDeviceSynchronize();
 
     SAFE_CALL(cudaFree(device_iteration));
     SAFE_CALL(cudaFree(device_r));
@@ -336,7 +299,6 @@ void solve_max_thrust(double precision, int& iteration_count, double *iteration,
 
     thrust::device_vector<double> descent_sqr_vector(number_of_elements);
     thrust::device_vector<double> descent_A_descent_vector(number_of_elements);
-
     thrust::device_vector<double> r_div_D(number_of_elements);
 
     int max_iterations = (N - 1) * (M - 1);
@@ -348,7 +310,7 @@ void solve_max_thrust(double precision, int& iteration_count, double *iteration,
         thrust::transform(device_r_vector.begin(), device_r_vector.end(), device_A_descent_vector.begin(), device_r_vector.begin(), add_mul(-step));
 
         thrust::transform(device_r_vector.begin(), device_r_vector.end(), device_D_vector.begin(), zr_next_vector.begin(), sqr_div());
-        zr_next = thrust::reduce(zr_next_vector.begin(), zr_next_vector.end());
+        zr_next = thrust::reduce(zr_next_vector.begin(), zr_next_vector.end(), 0.0, thrust::plus<double>());
 
         beta = zr_next / zr;
         zr = zr_next;
@@ -360,10 +322,9 @@ void solve_max_thrust(double precision, int& iteration_count, double *iteration,
 
         thrust::transform(device_descent_vector.begin(), device_descent_vector.end(), device_A_descent_vector.begin(), descent_A_descent_vector.begin(), thrust::multiplies<double>());
 
-        descent_A_descent = thrust::reduce(descent_A_descent_vector.begin(), descent_A_descent_vector.end());
-        descent_sqr = thrust::transform_reduce(device_descent_vector.begin(), device_descent_vector.end(), sqr(), 0, thrust::plus<double>());
+        descent_A_descent = thrust::reduce(descent_A_descent_vector.begin(), descent_A_descent_vector.end(), 0.0, thrust::plus<double>());
+        descent_sqr = thrust::transform_reduce(device_descent_vector.begin(), device_descent_vector.end(), sqr(), 0.0, thrust::plus<double>());
         
-
         step = zr / descent_A_descent;
 
         error = std::sqrt(step*step*descent_sqr*scalar_product_weight);

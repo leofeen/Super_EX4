@@ -343,8 +343,8 @@ Matrix<double> Solver::solve_explicit_gpu_thrust(double precision, int& iteratio
 
     auto step =  zr / descent_A_descent;
 
-    // solve_with_thrust(precision, iteration_count, iteration.get_ptr(0, 0), r.get_ptr(0, 0), descent.get_ptr(0, 0), A_descent.get_ptr(0, 0), scalar_product_weight, zr, inv_h_x_sqr, inv_h_y_sqr, step, this->M, this->N, this->D.get_ptr(0, 0));
-    solve_max_thrust(precision, iteration_count, iteration.get_ptr(0, 0), r.get_ptr(0, 0), descent.get_ptr(0, 0), A_descent.get_ptr(0, 0), scalar_product_weight, zr, inv_h_x_sqr, inv_h_y_sqr, step, this->M, this->N, this->D.get_ptr(0, 0));
+    solve_with_thrust(precision, iteration_count, iteration.get_ptr(0, 0), r.get_ptr(0, 0), descent.get_ptr(0, 0), A_descent.get_ptr(0, 0), scalar_product_weight, zr, inv_h_x_sqr, inv_h_y_sqr, step, this->M, this->N, this->D.get_ptr(0, 0));
+    // solve_max_thrust(precision, iteration_count, iteration.get_ptr(0, 0), r.get_ptr(0, 0), descent.get_ptr(0, 0), A_descent.get_ptr(0, 0), scalar_product_weight, zr, inv_h_x_sqr, inv_h_y_sqr, step, this->M, this->N, this->D.get_ptr(0, 0));
  
     return iteration;
 }
