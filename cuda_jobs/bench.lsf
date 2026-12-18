@@ -1,0 +1,21 @@
+#!/bin/bash
+#BSUB -J gpu_bench
+#BSUB -W 00:30
+#BSUB -n 20
+#BSUB -x
+#BSUB -gpu "num=2"
+#BSUB -R "span[hosts=1]"
+#BSUB -o gpu_bench.%J.out
+#BSUB -e gpu_bench.%J.err
+source /polusfs/setenv/setup.SMPI
+M=17000
+N=17000
+K=20
+echo "== gpu 1"
+mpiexec -np 1 ./build/GPU $M $N 1 $K
+echo "== gpu 2"
+mpiexec -np 2 ./build/GPU $M $N 2 $K
+echo "== omp 20"
+OMP_NUM_THREADS=20 OMP_PLACES=cores OMP_PROC_BIND=spread ./OMP $M $N 20 $K
+echo "== seq"
+./SEQ $M $N 0 $K

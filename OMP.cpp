@@ -1,7 +1,9 @@
 #include <solver.hpp>
 #include <iostream>
 #include <chrono>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 
 #define NUM_THREADS 4
@@ -26,12 +28,16 @@ double boundary_condition(double x, double y)
     return sin(x + y);
 }
 
+static double wall_time()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 int main(int argc, char* argv[])
 {
-    // omp_set_num_threads(std::stoi(argv[2]));
-    size_t M, N;
-    int index = 0;
-    if (argc == 4)
+    size_t M = N_POINTS, N = N_POINTS;
+    int index = 0, max_iter = 0;
+    if (argc >= 4)
     {
         M = std::stoi(argv[1]);
         N = std::stoi(argv[2]);
@@ -39,9 +45,13 @@ int main(int argc, char* argv[])
     }
     else
     {
-        M = N_POINTS;
-        N = M;
+        #ifdef _OPENMP
         omp_set_num_threads(NUM_THREADS);
+        #endif
+    }
+    if (argc >= 5)
+    {
+        max_iter = std::stoi(argv[4]);
     }
 
     double x_min = -2.1;
@@ -51,36 +61,34 @@ int main(int argc, char* argv[])
 
     int iteration_count = 1;
 
-    #ifdef _OPENMP
-    auto start_time = omp_get_wtime();
-    #else
-    auto start_time = std::chrono::high_resolution_clock::now();
-    #endif
-
+    double start_time = wall_time();
     Solver solver(M, N, boundary_condition, check_point_inside_region, x_min, x_max, y_min, y_max);
-    // std::cout << "start solving" << std::endl;
-    // auto result = solver.solve(1e-8, iteration_count);
-    auto result = solver.solve_explicit(1e-8, iteration_count);
+    double setup_time = wall_time() - start_time;
+    auto result = solver.solve_explicit(1e-8, iteration_count, max_iter);
+    double duration = wall_time() - start_time;
 
+    int threads = 1;
     #ifdef _OPENMP
-    auto end_time = omp_get_wtime();
-    auto duration = end_time - start_time;
+    threads = omp_get_max_threads();
+    const char* impl = "omp";
     #else
-    auto end_time = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time) / 1e6;
+    const char* impl = "seq";
     #endif
+    std::printf("RESULT impl=%s M=%zu N=%zu T=%d iters=%d time=%.6f w_center=%.12f\n",
+                impl, M, N, threads, iteration_count, duration, result.get(M / 2, N / 2));
+    std::printf("TIMES impl=%s M=%zu N=%zu T=%d iters=%d total=%.6f setup=%.6f update=%.6f direction=%.6f ap=%.6f\n",
+                impl, M, N, threads, iteration_count, duration, setup_time,
+                solver.time_update, solver.time_direction, solver.time_ap);
 
-    // auto file = std::ofstream("./result_main.txt");
-    // file << duration << ' ' << iteration_count << '\n';
-    // file << M << ' ' << N << ' ' << x_min << ' ' << x_max << ' ' << y_min << ' ' << y_max << '\n';
-    // file.close();
-
-    char filename[40];
-    std::sprintf(filename, "./result_%zu_%zu_%d.txt", M, N, index);
+    char filename[64];
+    std::snprintf(filename, sizeof(filename), "./result_%zu_%zu_%d.txt", M, N, index);
     FILE* file = fopen(filename, "w");
     std::fprintf(file, "%f %d\n", duration, iteration_count);
     std::fprintf(file, "%zu %zu %f %f %f %f\n", M, N, x_min, x_max, y_min, y_max);
     fclose(file);
 
-    result.write_to_file(filename);
+    if (double(M + 1) * double(N + 1) <= 4097.0 * 4097.0)
+    {
+        result.write_to_file(filename);
+    }
 }

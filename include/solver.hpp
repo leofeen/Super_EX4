@@ -3,23 +3,7 @@
 #include <matrix.hpp>
 #include <iostream>
 #include <cmath>
-// #include <mpi.h>
-#include <cuda_runtime.h>
-
-#define SAFE_CALL(err)do\
-{if(err != 0) \
-    {printf("ERROR [%s] in line %d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
-        exit(1); \
-    } \
-} while(0)
-
-
-void update_iteration_and_r(int M, int N, double *iteration, double step, double *descent, double *r, double *A_descent); // compute.cu
-void update_descent(const int M, const int N, double *descent, const double beta, double *r, double *D); // compute.cu
-void update_A_descent(const int M, const int N, double *A_descent, double *descent, double *D, const double inv_h_x_sqr, const double inv_h_y_sqr); // compute.cu
-
-void solve_with_thrust(double precision, int& iteration_count, double *iteration, double *r, double *descent, double *A_descent, double scalar_product_weight, double zr_init, double inv_h_x_sqr, double inv_h_y_sqr, double step_init, int M, int N, double *D); // compute.su
-void solve_max_thrust(double precision, int& iteration_count, double *iteration, double *r, double *descent, double *A_descent, double scalar_product_weight, double zr_init, double inv_h_x_sqr, double inv_h_y_sqr, double step_init, int M, int N, double *D); // compute.su
+#include <chrono>
 
 
 class Solver
@@ -32,9 +16,9 @@ public:
     ~Solver();
 
     Matrix<double> solve(double precision, int& iteration_count);
-    Matrix<double> solve_explicit(double precision, int& iteration_count);
-    Matrix<double> solve_explicit_gpu(double precision, int& iteration_count);
-    Matrix<double> solve_explicit_gpu_thrust(double precision, int& iteration_count);
+    Matrix<double> solve_explicit(double precision, int& iteration_count, int max_iter = 0);
+
+    double time_update = 0, time_direction = 0, time_ap = 0;
     // Matrix<double> solve_mpi(double precision, int& iteration_count);
 
 private:

@@ -1,3 +1,9 @@
+ARCH = sm_60
+HOST_COMP = mpicc
+NVCC = nvcc
+MAC_MPICXX = mpicxx
+export OMPI_CC = gcc
+
 OMP_xl : 
 	xlC_r -O1 -qstrict -qarch=pwr8 -qtune=pwr8 -qsmp=omp -I ./include -std=c++11 ./OMP.cpp ./source/solver.cpp -o OMP
 
@@ -19,9 +25,10 @@ MPI_xl_dump_errs :
 MPI_OMP_xl : 
 	mpixlC -O1 -qstrict -qarch=pwr8 -qtune=pwr8 -qsmp=omp -I ./include -std=c++11 ./MPI.cpp ./source/solver.cpp -o MPI_OMP
 
-GPU : 
-	nvcc -I ./include ./source/solver.cpp ./GPU.cpp -c
-	nvcc -arch=native -Xptxas -v ./source/compute.cu -c -o compute.o
-	nvcc compute.o GPU.o solver.o -o GPU
-	rm compute.o GPU.o solver.o
-	mv GPU ./build
+GPU : GPU.cpp source/gpu.cu include/gpu.hpp include/problem.hpp include/matrix.hpp
+	mkdir -p build
+	$(NVCC) -O3 -std=c++11 -arch=$(ARCH) -ccbin $(HOST_COMP) -Xcompiler -O1 -I ./include -x cu GPU.cpp source/gpu.cu -o build/GPU -lstdc++ -lm
+
+GPU_stub : GPU.cpp source/gpu_stub.cpp include/gpu.hpp include/problem.hpp include/matrix.hpp
+	mkdir -p build
+	$(MAC_MPICXX) -O1 -std=c++11 -I ./include GPU.cpp source/gpu_stub.cpp -o build/GPU_stub

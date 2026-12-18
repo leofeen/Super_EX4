@@ -1,0 +1,26 @@
+#!/bin/bash
+#BSUB -J gpu_test
+#BSUB -W 00:30
+#BSUB -n 2
+#BSUB -gpu "num=2"
+#BSUB -R "span[hosts=1]"
+#BSUB -o gpu_test.%J.out
+#BSUB -e gpu_test.%J.err
+source /polusfs/setenv/setup.SMPI
+nvidia-smi --query-gpu=index,name,memory.total --format=csv
+maxdiff() {
+    paste -d' ' <(tail -n +3 "$1") <(tail -n +3 "$2") |
+        awk '{n = NF / 2; for (i = 1; i <= n; i++) { d = $i - $(i + n); if (d < 0) d = -d; if (d > m) m = d } } END { printf "max diff %.3e\n", m }'
+}
+for n in 128 512 1024; do
+    ./SEQ $n $n 0
+    for p in 1 2; do
+        mpiexec -np $p ./build/GPU $n $n $p
+        maxdiff result_${n}_${n}_0.txt result_gpu_${n}_${n}_${p}.txt
+    done
+done
+for n in 2048 4096; do
+    for p in 1 2; do
+        mpiexec -np $p ./build/GPU $n $n $p
+    done
+done

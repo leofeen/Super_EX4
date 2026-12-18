@@ -99,7 +99,12 @@ Matrix<double> Solver::solve(double precision, int& iteration_count)
     return next_iteration;
 }
 
-Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
+static double wall_time()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+Matrix<double> Solver::solve_explicit(double precision, int& iteration_count, int max_iter)
 {
     double beta;
     Matrix<double> iteration(this->M+1, this->N+1);
@@ -123,7 +128,8 @@ Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
     auto step =  zr / descent_A_descent;
 
     int max_iterations = (this->N - 1) * (this->M - 1);
-    // int max_iterations = 2;
+    if (max_iter > 0 && max_iter < max_iterations)
+        max_iterations = max_iter;
     int iteration_number;
     for (iteration_number = 1; iteration_number <= max_iterations; iteration_number++)
     {
@@ -144,6 +150,7 @@ Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
         }
         #endif
 
+        double t0 = wall_time();
         #pragma omp parallel for reduction(+ : zr_next)
         for (size_t i = 1; i <= this->M-1; i++)
         {
@@ -157,6 +164,8 @@ Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
             }
         }
 
+        double t1 = wall_time();
+        this->time_update += t1 - t0;
         beta = zr_next / zr;
         zr = zr_next;
 
@@ -169,6 +178,9 @@ Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
             }
         }
     
+        double t2 = wall_time();
+        this->time_direction += t2 - t1;
+
         descent_A_descent = 0;
         descent_sqr = 0;
         #pragma omp parallel for reduction(+ : descent_A_descent, descent_sqr)
@@ -182,6 +194,8 @@ Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
                 descent_sqr += descent.get(i, j) * descent.get(i, j);
             }
         }
+
+        this->time_ap += wall_time() - t2;
 
         step = zr / descent_A_descent;
 
@@ -212,143 +226,6 @@ Matrix<double> Solver::solve_explicit(double precision, int& iteration_count)
     iteration_count = iteration_number;
     return iteration;
 }
-
-Matrix<double> Solver::solve_explicit_gpu(double precision, int& iteration_count)
-{
-    double beta;
-    Matrix<double> iteration(this->M+1, this->N+1);
-
-    double error;
-
-    auto r = this->B - this->operator_A(iteration);
-
-    auto descent = r.hadamard_division(this->D);
-    auto A_descent = this->operator_A(descent);
-
-    double scalar_product_weight = this->h_x * this->h_y;
-    double zr = this->scalar_product(descent, r) / scalar_product_weight;
-    double zr_next;
-    double descent_A_descent = this->scalar_product(A_descent, descent) / scalar_product_weight;
-    double descent_sqr;
-
-    double inv_h_x_sqr = 1.0 / pow(this->h_x, 2);
-    double inv_h_y_sqr = 1.0 / pow(this->h_y, 2);
-
-    auto step =  zr / descent_A_descent;
-
-    int number_of_elements = (this->M + 1)*(this->N + 1);
-    double* device_iteration;
-    double* device_r;
-    double* device_descent;
-    double* device_A_descent;
-    double* device_D;
-
-    SAFE_CALL(cudaMalloc((void**) &device_iteration, number_of_elements*sizeof(double)));
-    SAFE_CALL(cudaMalloc((void**) &device_r, number_of_elements*sizeof(double)));
-    SAFE_CALL(cudaMalloc((void**) &device_descent, number_of_elements*sizeof(double)));
-    SAFE_CALL(cudaMalloc((void**) &device_A_descent, number_of_elements*sizeof(double)));
-    SAFE_CALL(cudaMalloc((void**) &device_D, number_of_elements*sizeof(double)));
-
-    cudaMemcpy(device_D, this->D.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-
-    cudaMemcpy(device_iteration, iteration.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(device_r, r.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(device_descent, descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(device_A_descent, A_descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-
-    int max_iterations = (this->N - 1) * (this->M - 1);
-    // int max_iterations = 2;
-    int iteration_number;
-    for (iteration_number = 1; iteration_number <= max_iterations; iteration_number++)
-    {
-        zr_next = 0;
-
-        // cudaMemcpy(device_iteration, iteration.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-        // cudaMemcpy(device_r, r.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-        // cudaMemcpy(device_descent, descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-        // cudaMemcpy(device_A_descent, A_descent.get_ptr(0, 0), number_of_elements*sizeof(double), cudaMemcpyHostToDevice);
-
-        update_iteration_and_r(this->M, this->N, device_iteration, step, device_descent, device_r, device_A_descent);
-
-        cudaMemcpy(r.get_ptr(0, 0), device_r, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
-        
-        #pragma omp parallel for reduction(+ : zr_next)
-        for (size_t i = 1; i <= this->M-1; i++)
-        {
-            for (size_t j = 1; j <= this->N-1; j++)
-            {
-                zr_next += r.get(i, j) * r.get(i, j) / this->D.get(i, j);
-            }
-        }
-
-        beta = zr_next / zr;
-        zr = zr_next;
-
-        update_descent(this->M, this->N, device_descent, beta, device_r, device_D);
-        cudaMemcpy(descent.get_ptr(0, 0), device_descent, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
-    
-        descent_A_descent = 0;
-        descent_sqr = 0;
-
-        update_A_descent(this->M, this->N, device_A_descent, device_descent, device_D, inv_h_x_sqr, inv_h_y_sqr);
-        cudaMemcpy(A_descent.get_ptr(0, 0), device_A_descent, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
-
-        #pragma omp parallel for reduction(+ : descent_A_descent, descent_sqr)
-        for (size_t i = 1; i <= this->M-1; i++)
-        {
-            for (size_t j = 1; j <= this->N-1; j++)
-            {
-                descent_A_descent += descent.get(i, j) * A_descent.get(i, j);
-                descent_sqr += descent.get(i, j) * descent.get(i, j);
-            }
-        }
-
-        step = zr / descent_A_descent;
-
-        error = std::sqrt(step*step*descent_sqr*scalar_product_weight);
-
-        if (error < precision)
-        {
-            break;
-        }
-    }
-
-    cudaMemcpy(iteration.get_ptr(0, 0), device_iteration, number_of_elements*sizeof(double), cudaMemcpyDeviceToHost);
-
-    SAFE_CALL(cudaFree(device_iteration));
-    SAFE_CALL(cudaFree(device_r));
-    SAFE_CALL(cudaFree(device_descent));
-    SAFE_CALL(cudaFree(device_A_descent));
-    SAFE_CALL(cudaFree(device_D));
-
-    iteration_count = iteration_number;
-    return iteration;
-}
-
-Matrix<double> Solver::solve_explicit_gpu_thrust(double precision, int& iteration_count)
-{
-    Matrix<double> iteration(this->M+1, this->N+1);
-
-    auto r = this->B - this->operator_A(iteration);
-
-    auto descent = r.hadamard_division(this->D);
-    auto A_descent = this->operator_A(descent);
-
-    double scalar_product_weight = this->h_x * this->h_y;
-    double zr = this->scalar_product(descent, r) / scalar_product_weight;
-    double descent_A_descent = this->scalar_product(A_descent, descent) / scalar_product_weight;
-
-    double inv_h_x_sqr = 1.0 / pow(this->h_x, 2);
-    double inv_h_y_sqr = 1.0 / pow(this->h_y, 2);
-
-    auto step =  zr / descent_A_descent;
-
-    solve_with_thrust(precision, iteration_count, iteration.get_ptr(0, 0), r.get_ptr(0, 0), descent.get_ptr(0, 0), A_descent.get_ptr(0, 0), scalar_product_weight, zr, inv_h_x_sqr, inv_h_y_sqr, step, this->M, this->N, this->D.get_ptr(0, 0));
-    // solve_max_thrust(precision, iteration_count, iteration.get_ptr(0, 0), r.get_ptr(0, 0), descent.get_ptr(0, 0), A_descent.get_ptr(0, 0), scalar_product_weight, zr, inv_h_x_sqr, inv_h_y_sqr, step, this->M, this->N, this->D.get_ptr(0, 0));
- 
-    return iteration;
-}
-
 
 // Matrix<double> Solver::solve_mpi(double precision, int &iteration_count)
 // {
